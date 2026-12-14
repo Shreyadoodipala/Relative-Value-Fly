@@ -7,11 +7,18 @@ rule (backtest.evaluation_months) is applied identically, then:
   T1a stylised-shock ENTRY RISK, RMS $/bp (parallel, symmetric steepening)      [M3]
   T1b realised DIRECTION-ADJUSTED level/slope betas, Newey-West t-stats          [M1]
       + the original pooled betas, side by side, for disclosure                  [M4]
-  T1d PRIMARY TEST (D15/M5): (equal-DV01 - PCA) direction-adjusted difference    [M2]
-      regressed on level/slope, Newey-West t-stats
+  T1d POST-HOC HOLDOUT DIAGNOSTIC (D15): (equal-DV01 - PCA) direction-adjusted   [M2]
+      difference regressed on level/slope, Newey-West t-stats, plus the reading of
+      what it implies for ABSOLUTE exposure (same-sign rule)
   T2  paired monthly difference (paired t-test, PCA - eq)
   T3  moving-block bootstrap of the paired mean difference, CENTRED null p-value [M6]
   T4  D6 breakevens and the 0/0.25/0.5/1bp cost grid; no crossover number        [M7]
+  T5  Pitman-Morgan volatility test, direction-only and proportional sizing      [M9]
+  R1  T1 robustness: level/slope from SPOT 2Y/5Y/10Y par rates                   [robustness]
+
+Before any test it runs the synthetic roll-day sign check (sign flip, roll to flat,
+liquidation) and, on every real run, validates the direction adjustment against the holds
+table (results.validate_direction_adjustment); any failure stops the script.
 
 Writes step10_<curve>_* outputs.
 """
@@ -45,20 +52,35 @@ def load_run(curve):
     em = backtest.evaluation_months(monthly, res)
     val_dates = em.index.get_level_values("valuation_date").unique().sort_values()
     factors = results.curve_factors(fwd, val_dates)
+    spot_factors = results.spot_curve_factors(vals, val_dates)
+    # pre-declared proportional-sizing sensitivity, for the T5 volatility test under both rules
+    sig_p = backtest.build_signals(fwd, pca_df, windows, sizing="proportional")
+    res_p = backtest.run_backtest(fwd, curves, sig_p, curve, trade_window)
+    em_p = backtest.evaluation_months(backtest.monthly_pnl(res_p["ledger"], fwd, trade_window), res_p)
     return {"fwd": fwd, "sig": sig, "res": res, "monthly": monthly, "eval": em,
-            "val_dates": val_dates, "factors": factors, "trade_window": trade_window}
+            "val_dates": val_dates, "factors": factors, "spot_factors": spot_factors,
+            "sig_proportional": sig_p, "res_proportional": res_p,
+            "eval_proportional": em_p, "trade_window": trade_window}
 
 
 def report(curve, run):
     em, factors = run["eval"], run["factors"]
     res, sig, fwd, tw = run["res"], run["sig"], run["fwd"], run["trade_window"]
-    tag = {"sofr": "SOFR holdout (out of sample, PRIMARY sample)",
+    tag = {"sofr": "SOFR holdout (out of sample, headline sample)",
            "libor": "LIBOR development (comparison)"}[curve]
     print("\n" + "=" * 78)
     print(f"RESULTS - {tag}")
     print("=" * 78)
     vd = run["val_dates"]
     print(f"evaluation sample: {len(vd)} months, {vd.min().date()} to {vd.max().date()}")
+
+    # ---- direction-adjustment validation on the real runs (raises on failure)
+    chk = pd.DataFrame({
+        "direction": results.validate_direction_adjustment(fwd, sig, res, tw),
+        "proportional": results.validate_direction_adjustment(
+            fwd, run["sig_proportional"], run["res_proportional"], tw)}).T
+    print("\nDirection-adjustment check vs holds table (each day signed by the book that earned it):")
+    print(chk.to_string())
 
     # ---- T1a stylised-shock entry risk (M3)
     shock = results.stylised_shock_risk(res)
@@ -85,18 +107,18 @@ def report(curve, run):
     print("   " + ps.round({"level_beta": 1, "level_t": 2, "slope_beta": 1, "slope_t": 2,
                             "r2": 3}).to_string().replace("\n", "\n   "))
 
-    # ---- T1d PRIMARY difference test (M2, D15/M5)
+    # ---- T1d headline post-hoc difference diagnostic (M2, D15) + absolute reading
     diff = results.difference_exposure(factors, res, sig, fwd, tw)
-    primary = " *** PRIMARY TEST (D15) ***" if curve == "sofr" else ""
+    tag_d = " *** HEADLINE POST-HOC HOLDOUT DIAGNOSTIC (D15) ***" if curve == "sofr" else ""
     print(f"\nT1d. DIFFERENCE exposure (equal-DV01 - PCA), direction-adjusted, Newey-West"
-          f"{primary}:")
+          f"{tag_d}:")
     print(f"   level beta {diff['level_beta']:,.1f} (t {diff['level_t']:.2f}) | "
           f"slope beta {diff['slope_beta']:,.1f} (t {diff['slope_t']:.2f}) | "
           f"R2 {diff['r2']:.3f} | n {int(diff['n'])} | NW lag {int(diff['nw_lag'])}")
-    sig_lvl = "yes" if abs(diff["level_t"]) > 1.96 else "no"
-    sig_slp = "yes" if abs(diff["slope_t"]) > 1.96 else "no"
-    print(f"   equal-DV01 carries MORE exposure than PCA?  level: {sig_lvl}  slope: {sig_slp}  "
-          f"(|t| > 1.96)")
+    absr = results.absolute_exposure_reading(expo, diff)
+    print("   what the signed difference implies for ABSOLUTE exposure (same-sign rule):")
+    print("   " + absr[["beta_pca", "beta_eq", "same_sign", "abs_gap_eq_minus_pca", "reading"]]
+          .to_string(float_format=lambda x: f"{x:,.1f}").replace("\n", "\n   "))
 
     # ---- T2 paired monthly difference
     paired = backtest.paired_monthly(em)
@@ -128,7 +150,39 @@ def report(curve, run):
           f"{be['advantage_crosses_zero_on_grid']}  -> no cost 'crossover' reported (M7); the gap "
           f"is cost-insensitive")
 
+    # ---- T5 volatility test, both sizing rules (M9)
+    vt = {}
+    for label, e in (("direction", em), ("proportional", run["eval_proportional"])):
+        p_, q_ = e.xs("pca", level="fly")["net"], e.xs("eq", level="fly")["net"]
+        vt[label] = results.variance_test(p_.to_numpy(), q_.to_numpy())
+    vt = pd.DataFrame(vt).T
+    print("\nT5. Monthly net P&L volatility, Pitman-Morgan test of equal variances (M9):")
+    print(vt[["n", "sd_pca", "sd_eq", "sd_ratio_pca_over_eq", "pm_t", "p_value"]].round(
+        {"sd_pca": 0, "sd_eq": 0, "sd_ratio_pca_over_eq": 3, "pm_t": 2, "p_value": 3}).to_string())
+
+    # ---- R1 robustness: T1 with spot-rate factors
+    sf = run["spot_factors"]
+    expo_spot = results.level_slope_exposure(em, sf, res=res, signals=sig, fwd=fwd, trade_window=tw)
+    diff_spot = results.difference_exposure(sf, res, sig, fwd, tw)
+    print("\nR1. T1 robustness - level/slope from SPOT 2Y/5Y/10Y par rates (direction-adjusted, "
+          "Newey-West t):")
+    print(expo_spot[["level_beta", "level_t", "slope_beta", "slope_t", "r2"]].round(
+        {"level_beta": 1, "level_t": 2, "slope_beta": 1, "slope_t": 2, "r2": 3}).to_string())
+    print(f"   difference (equal-DV01 - PCA): level {diff_spot['level_beta']:,.1f} "
+          f"(t {diff_spot['level_t']:.2f}) | slope {diff_spot['slope_beta']:,.1f} "
+          f"(t {diff_spot['slope_t']:.2f}) | R2 {diff_spot['r2']:.3f}")
+    absr_spot = results.absolute_exposure_reading(expo_spot, diff_spot)
+    print("   " + absr_spot[["beta_pca", "beta_eq", "same_sign", "abs_gap_eq_minus_pca", "reading"]]
+          .to_string(float_format=lambda x: f"{x:,.1f}").replace("\n", "\n   "))
+
     # ---- write outputs
+    chk.to_csv(CLEAN / f"step10_{curve}_direction_check.csv")
+    pd.concat({"forward_factors": absr, "spot_factors": absr_spot}).to_csv(
+        CLEAN / f"step10_{curve}_absolute_exposure_reading.csv")
+    vt.to_csv(CLEAN / f"step10_{curve}_variance_tests.csv")
+    pd.concat([expo_spot.reset_index().assign(row=lambda x: x.fly),
+               diff_spot.to_frame().T.assign(row="eq_minus_pca")]).set_index("row").to_csv(
+        CLEAN / f"step10_{curve}_robustness_spot_factors.csv")
     expo.to_csv(CLEAN / f"step10_{curve}_level_slope_exposure.csv")
     pooled.to_csv(CLEAN / f"step10_{curve}_level_slope_exposure_pooled_original.csv")
     diff.to_frame("difference_exposure").to_csv(CLEAN / f"step10_{curve}_difference_exposure.csv")
@@ -140,11 +194,18 @@ def report(curve, run):
     be["breakeven_cost_bp"].to_frame("breakeven_bp").to_csv(CLEAN / f"step10_{curve}_breakevens.csv")
     run["factors"].to_csv(CLEAN / f"step10_{curve}_curve_factors.csv")
     return {"expo": expo, "pooled": pooled, "diff": diff, "shock": shock,
-            "paired_t": tt, "boot": bb, "breakevens": be}
+            "paired_t": tt, "boot": bb, "breakevens": be, "variance": vt,
+            "expo_spot": expo_spot, "diff_spot": diff_spot, "absolute": absr,
+            "absolute_spot": absr_spot, "direction_check": chk}
 
+
+print("Synthetic roll-day sign check (open, sign flip, roll to flat, liquidation):")
+print(results.roll_day_sign_check().to_string())
+print("-> passed: each day's P&L is signed by the book held coming into the close")
 
 runs = {c: load_run(c) for c in ("sofr", "libor")}
 out = {c: report(c, runs[c]) for c in ("sofr", "libor")}
 print("\nwritten: step10_{sofr,libor}_{level_slope_exposure,level_slope_exposure_pooled_original,"
       "difference_exposure,stylised_shock_risk,paired_monthly,paired_tests,cost_grid,breakevens,"
-      "curve_factors}.csv")
+      "curve_factors,variance_tests,robustness_spot_factors,direction_check,"
+      "absolute_exposure_reading}.csv")

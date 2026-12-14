@@ -5,9 +5,11 @@ research question, D4, D6, D15.
 The tests run on the monthly P&L table (step9_<curve>_monthly.csv) over the common
 post-inception evaluation sample (backtest.evaluation_months). The exposure stage was rebuilt
 on 10 Dec 2026 to address review points M1-M4 (see Methodology_Decision_Log.md, "Results review
-(M1-M8)"). The declared PRIMARY test is the realised-exposure difference on the SOFR holdout
-(D15, M5): the direction-adjusted regression of (equal-DV01 - PCA) monthly P&L on independent
-level and slope moves, with Newey-West t-stats.
+(M1-M8)") and corrected on 11 Dec 2026 for the roll-day sign (see held_direction_daily). The
+direction-adjusted exposure tests were chosen AFTER the SOFR holdout had been seen, so they are a
+POST-HOC HOLDOUT DIAGNOSTIC (D15), reported next to the original pooled result, not a
+pre-registered confirmatory test. The headline diagnostic is the direction-adjusted regression of
+(equal-DV01 - PCA) monthly P&L on independent level and slope moves, with Newey-West t-stats.
 
   T1  Exposure, reported under two clearly separated definitions (M3):
 
@@ -29,7 +31,8 @@ level and slope moves, with Newey-West t-stats.
           We regress each fly's DIRECTION-ADJUSTED monthly P&L on the monthly changes (dL, dS)
           with an intercept. Direction adjustment (M1): the signal flips the whole book with
           a = sign(z), so a raw regression pools long- and short-fly months and the exposure
-          cancels. We multiply each day's mark P&L by the fly's held signed position that day
+          cancels. We multiply each day's mark P&L by the signed position of the book that EARNED
+          it, i.e. the book held coming into that close, before any close-time rebalance
           (+1 receive-belly, -1 pay-belly, 0 flat), built FROM THE DAILY LEDGER so roll months
           are exact, then sum to the month. The betas are then the realised $-DV01 exposure per
           bp of a level / slope move held as a long fly; a smaller |beta| means the fly was
@@ -40,10 +43,13 @@ level and slope moves, with Newey-West t-stats.
           dL, dS, no direction adjustment, plain OLS) so the pre-correction numbers sit next to
           the corrected ones.
 
-  T1diff  Difference exposure (M2, PRIMARY TEST per D15/M5). A single regression of the
-          direction-adjusted (equal-DV01 - PCA) monthly P&L on [dL, dS], Newey-West t-stats.
-          This tests directly whether the two flies differ in their realised level / slope
-          exposure, which separate per-fly t-stats do not.
+  T1diff  Difference exposure (M2; the headline POST-HOC HOLDOUT DIAGNOSTIC, D15). A single
+          regression of the direction-adjusted (equal-DV01 - PCA) monthly P&L on [dL, dS],
+          Newey-West t-stats. It tests whether the two flies' SIGNED realised betas differ. It
+          supports a lower ABSOLUTE exposure for PCA only where the two flies' betas share a sign
+          (then signed and absolute gaps coincide); where the signs are opposite the signed
+          difference adds the two betas and overstates the absolute gap, so the absolute reading
+          is inconclusive (see absolute_exposure_reading).
 
   T2  Paired monthly difference. d_t = net_pca_t - net_eq_t over the evaluation months. Paired
       two-sided t-test of mean(d) = 0. The pairing removes the common market move.
@@ -59,6 +65,18 @@ level and slope moves, with Newey-West t-stats.
       The PCA-vs-eq cost "crossover" is NOT reported as a number (M7): the two flies trade the
       same gross DV01, so their costs nearly cancel in the difference and the gap is
       cost-insensitive (no crossover anywhere on the 0-1bp grid).
+
+  T5  Volatility comparison (M9). Pitman-Morgan test of equal variances for paired samples:
+      for the paired monthly net P&L series a (PCA) and b (equal-DV01), var(a) = var(b) exactly
+      when corr(a + b, a - b) = 0, tested with t = r sqrt(n - 2) / sqrt(1 - r^2), n - 2 dof.
+      Reported with the sd ratio, under both sizing rules (direction-only main and the
+      pre-declared proportional sensitivity), because the ranking differs between them.
+
+  R1  Robustness of T1 to the factor definition. The T1b/T1d regressions are re-run with level
+      and slope built from the SPOT par swap rates (2Y, 5Y, 10Y) instead of the traded forwards,
+      so the factors share no construction with the hedge PCA:
+        level  L = (s2Y + s5Y + s10Y) / 3   (bp)
+        slope  S = s10Y - s2Y               (bp)
 """
 import numpy as np
 import pandas as pd
@@ -79,6 +97,17 @@ def curve_factors(fwd, valuation_dates):
     level = f.mean(axis=1)
     slope = f["1y10y"] - f["1y2y"]
     fac = pd.DataFrame({"level_bp": level, "slope_bp": slope})
+    fac["dL"] = fac["level_bp"].diff()
+    fac["dS"] = fac["slope_bp"].diff()
+    return fac
+
+
+def spot_curve_factors(values, valuation_dates):
+    """R1 robustness factors from the SPOT par swap rates (step4 values, percentage points):
+    level = mean of 2Y, 5Y, 10Y; slope = 10Y - 2Y; in bp, then month-to-month changes (dL, dS).
+    Same column names as curve_factors so the T1 functions accept either."""
+    v = values.loc[valuation_dates, ["2Y", "5Y", "10Y"]] * 100.0      # pct points -> bp
+    fac = pd.DataFrame({"level_bp": v.mean(axis=1), "slope_bp": v["10Y"] - v["2Y"]})
     fac["dL"] = fac["level_bp"].diff()
     fac["dS"] = fac["slope_bp"].diff()
     return fac
@@ -120,26 +149,140 @@ def _ols(y, X, hac_lag=None):
 
 # --------------------------------------------------------------- held direction (M1)
 def held_direction_daily(fwd, signals, res, trade_window):
-    """Daily signed fly position over the trade window, built from the event log (the exact
-    roll dates) and the frozen signals: +1 when the book is receiving the belly, -1 when paying
-    the belly, 0 before the first execution and after liquidation. The position changes only on
-    executed-rebalance dates (to sign(a) of the executed signal) and goes to 0 at liquidation.
-    Both flies share the same signal, so one series applies to both (M1: build from the ledger so
-    roll months are exact)."""
+    """Daily sign of the book that EARNED each day's mark P&L, over the trade window.
+
+    The ledger books the mark P&L into close d (roll + market) to the book held COMING INTO that
+    close: on a roll date the aged book is marked through the close and then closed, and the fresh
+    book is opened at par at that same close, so it earns nothing on its opening day. The sign for
+    day d is therefore the position held BEFORE any close-time rebalance on d:
+      +1 receiving the belly, -1 paying the belly, 0 flat (before the first execution, after a roll
+      to flat under the D14 band, and after liquidation).
+    The state is updated AFTER stamping the day: on an executed rebalance it becomes sign(a) of the
+    executed signal (0 for a roll to flat), and on liquidation it becomes 0.
+
+    Correction (11 Dec 2026): the 10 Dec version updated the state BEFORE stamping the day, so on a
+    sign-flip roll the aged book's last-day P&L got the new book's sign, and on a roll to flat it
+    was multiplied by 0 and dropped. Trading P&L was never affected; only this measurement.
+    Both flies share the same signal, so one series applies to both. Validated independently
+    against the holds table by validate_direction_adjustment."""
     cal = fwd.index[fwd["window"] == trade_window]
     ev = res["events"]
-    execs = {r["date"]: np.sign(signals.at[r["signal_date"], "a"])
+    execs = {r["date"]: float(np.sign(signals.at[r["signal_date"], "a"]))
              for _, r in ev[ev.event == "executed"].iterrows()}
     liq = set(ev[ev.event.isin(["liquidated", "unliquidated"])]["date"])
     s = pd.Series(0.0, index=cal)
     cur = 0.0
     for d in cal:
+        s[d] = cur                    # P&L into close d belongs to the book held coming in
         if d in execs:
-            cur = float(execs[d])
-        s[d] = cur
+            cur = execs[d]            # fresh book (or flat) from this close onwards
         if d in liq:
             cur = 0.0
     return s
+
+
+def held_direction_from_holds(fwd, res, trade_window, belly="1y5y"):
+    """INDEPENDENT reconstruction of the same daily sign from the holds table (one row per
+    contract, with trade_date, exit_date and its receive/pay sign). A contract earns mark P&L on
+    every day d with trade_date < d <= exit_date (opened at par at the trade-date close, marked
+    through its exit close). The belly leg's sign is the fly's direction for both flies (belly
+    weight > 0). Used only to check held_direction_daily; shares no code with it."""
+    cal = fwd.index[fwd["window"] == trade_window]
+    s = pd.Series(0.0, index=cal)
+    h = res["holds"]
+    h = h[(h["fly"] == "pca") & (h["leg"] == belly)]
+    for _, r in h.iterrows():
+        end = r["exit_date"] if pd.notna(r["exit_date"]) else cal.max()
+        mask = (cal > r["trade_date"]) & (cal <= end)
+        if (s[mask] != 0).any():
+            raise AssertionError(f"overlapping holds around {r['trade_date']}")
+        s[mask] = float(np.sign(r["sign"]))
+    return s
+
+
+def validate_direction_adjustment(fwd, signals, res, trade_window, flies=("pca", "eq"),
+                                  tol=1e-6):
+    """Checks the direction adjustment on a real run, two independent ways, and raises on failure:
+      (1) held_direction_daily equals the holds-table reconstruction on every trade-window day;
+      (2) per fly, the total direction-adjusted mark P&L equals the sum over holds of
+          belly-sign x exit_value (the hold P&L already reconciled leg by leg in Stage 5), so
+          every day's P&L is signed by the book that earned it, roll days included.
+    Returns a one-row summary: days checked, executed rolls, sign flips, rolls to flat."""
+    held = held_direction_daily(fwd, signals, res, trade_window)
+    ref = held_direction_from_holds(fwd, res, trade_window)
+    bad = held.index[held != ref]
+    if len(bad):
+        raise AssertionError(f"held direction differs from holds table on {len(bad)} day(s), "
+                             f"first {bad[0].date()}")
+    led = res["ledger"]
+    h = res["holds"]
+    for f in flies:
+        x = led.xs(f, level="fly")
+        mark = (x["roll"].fillna(0.0) + x["market"].fillna(0.0))
+        adj_total = float((held.reindex(mark.index).fillna(0.0) * mark).sum())
+        hf = h[h["fly"] == f]
+        sign = hf[hf["leg"] == "1y5y"].set_index(["signal_date", "trade_date"])["sign"]
+        per_hold = hf.groupby(["signal_date", "trade_date"])["exit_value"].sum()
+        ref_total = float((np.sign(sign.reindex(per_hold.index)) * per_hold).sum())
+        if abs(adj_total - ref_total) > tol * max(1.0, abs(ref_total)):
+            raise AssertionError(f"{f}: direction-adjusted total {adj_total:,.4f} != holds "
+                                 f"{ref_total:,.4f}")
+    ev = res["events"]
+    ex = ev[ev.event == "executed"]
+    signs = [float(np.sign(signals.at[sd, "a"])) for sd in ex["signal_date"]]
+    prev = [0.0] + signs[:-1]
+    flips = sum(1 for a, b in zip(prev, signs) if a != 0 and b != 0 and a != b)
+    to_flat = sum(1 for a, b in zip(prev, signs) if a != 0 and b == 0)
+    return pd.Series({"days_checked": len(held), "executed_rolls": len(ex),
+                      "sign_flips": flips, "rolls_to_flat": to_flat,
+                      "direction_matches_holds": True, "totals_match_holds": True})
+
+
+def roll_day_sign_check():
+    """Synthetic unit test of held_direction_daily on a 10-day calendar with every roll type:
+      d1 open +1 (from flat) | d3 SIGN FLIP to -1 | d5 ROLL TO FLAT (a = 0) | d6 open +1 |
+      d8 LIQUIDATION.
+    Raw fly marks: d2 10, d3 20, d4 5, d5 7, d7 3, d8 4 (0 elsewhere; a book earns nothing on its
+    opening day). Correct signs (book held coming into each close): d2 +1, d3 +1 (old book),
+    d4 -1, d5 -1 (old book), d7 +1, d8 +1 (liquidated book), else 0. Expected direction-adjusted
+    total = 10 + 20 - 5 - 7 + 3 + 4 = 25. The 10 Dec logic gives 10 - 20 - 5 + 0 + 3 + 4 = -8.
+    Raises on failure; returns the check table."""
+    cal = pd.bdate_range("2030-01-01", periods=10)
+    d = list(cal)
+    fwd = pd.DataFrame({"window": "w"}, index=cal)
+    sig_dates = [d[0], d[2], d[4], d[5]]
+    signals = pd.DataFrame({"a": [1.0, -1.0, 0.0, 1.0]}, index=pd.DatetimeIndex(sig_dates))
+    events = pd.DataFrame([
+        {"date": d[1], "event": "executed", "signal_date": d[0]},
+        {"date": d[3], "event": "executed", "signal_date": d[2]},
+        {"date": d[5], "event": "executed", "signal_date": d[4]},   # roll to flat
+        {"date": d[6], "event": "executed", "signal_date": d[5]},
+        {"date": d[8], "event": "liquidated", "signal_date": pd.NaT}])
+    raw = pd.Series(0.0, index=cal)
+    raw[d[2]], raw[d[3]], raw[d[4]], raw[d[5]], raw[d[7]], raw[d[8]] = 10, 20, 5, 7, 3, 4
+    ledger = pd.concat({"pca": pd.DataFrame({"roll": 0.0, "market": raw})}, names=["fly", "date"])
+    ledger = ledger.swaplevel().sort_index()
+    holds = pd.DataFrame([
+        {"fly": "pca", "leg": "1y5y", "signal_date": d[0], "trade_date": d[1], "exit_date": d[3],
+         "sign": 1.0, "exit_value": 30.0},
+        {"fly": "pca", "leg": "1y5y", "signal_date": d[2], "trade_date": d[3], "exit_date": d[5],
+         "sign": -1.0, "exit_value": 12.0},
+        {"fly": "pca", "leg": "1y5y", "signal_date": d[5], "trade_date": d[6], "exit_date": d[8],
+         "sign": 1.0, "exit_value": 7.0}])
+    res = {"events": events, "ledger": ledger, "holds": holds}
+    held = held_direction_daily(fwd, signals, res, "w")
+    expected = pd.Series([0, 0, 1, 1, -1, -1, 0, 1, 1, 0], index=cal, dtype=float)
+    adj_total = float((held * raw).sum())
+    table = pd.DataFrame({"raw_mark": raw, "expected_sign": expected, "held_sign": held,
+                          "adjusted": held * raw})
+    if not held.equals(expected):
+        raise AssertionError("roll_day_sign_check: held signs wrong\n" + table.to_string())
+    if abs(adj_total - 25.0) > 1e-12:
+        raise AssertionError(f"roll_day_sign_check: adjusted total {adj_total} != 25")
+    if not held_direction_from_holds(fwd, res, "w").equals(expected):
+        raise AssertionError("roll_day_sign_check: holds reconstruction disagrees")
+    validate_direction_adjustment(fwd, signals, res, "w", flies=("pca",))
+    return table
 
 
 def direction_adjusted_monthly(res, held_sign, valuation_dates, flies=("pca", "eq")):
@@ -214,11 +357,12 @@ def level_slope_exposure_pooled(monthly_eval, factors, flies=("pca", "eq")):
 
 
 def difference_exposure(factors, res, signals, fwd, trade_window):
-    """PRIMARY TEST (D15/M5, M2). Regress the direction-adjusted (equal-DV01 - PCA) monthly P&L
-    on [dL, dS] with a Newey-West HAC covariance. A negative, significant level/slope beta means
-    the equal-DV01 fly carries MORE of that exposure than the PCA fly out of sample (the hedge
-    reduces it). Returns a one-row Series with both betas, their Newey-West t-stats, the lag and
-    the R^2."""
+    """Headline POST-HOC HOLDOUT DIAGNOSTIC (D15, M2). Regress the direction-adjusted
+    (equal-DV01 - PCA) monthly P&L on [dL, dS] with a Newey-West HAC covariance. A negative,
+    significant beta means the equal-DV01 fly's SIGNED beta is below the PCA fly's; it is
+    evidence of a lower ABSOLUTE exposure for PCA only when the two betas share a sign
+    (absolute_exposure_reading). Returns a one-row Series with both betas, their Newey-West
+    t-stats, the lag and the R^2."""
     vd = factors.index
     da = direction_adjusted_monthly(res, held_direction_daily(fwd, signals, res, trade_window),
                                     vd, flies=("pca", "eq"))
@@ -231,6 +375,33 @@ def difference_exposure(factors, res, signals, fwd, trade_window):
                       "level_beta": beta[1], "level_se": se[1], "level_t": t[1],
                       "slope_beta": beta[2], "slope_se": se[2], "slope_t": t[2],
                       "intercept": beta[0], "r2": r2})
+
+
+def absolute_exposure_reading(expo, diff, t_crit=1.96):
+    """How far the SIGNED difference test supports a lower ABSOLUTE exposure for the PCA fly,
+    per factor. Supported only if (i) the difference (eq - PCA) is significant, (ii) the two
+    flies' betas share a sign, so the signed gap equals the absolute gap, and (iii) |beta_eq| >
+    |beta_pca|. With opposite signs the signed difference adds the two betas and overstates the
+    absolute gap, so the reading is 'inconclusive'."""
+    rows = {}
+    for fac in ("level", "slope"):
+        bp = expo.loc[("pca", "da_gross"), f"{fac}_beta"]
+        be = expo.loc[("eq", "da_gross"), f"{fac}_beta"]
+        same = bool(np.sign(bp) == np.sign(be))
+        sig = bool(abs(diff[f"{fac}_t"]) > t_crit)
+        if sig and same and abs(be) > abs(bp):
+            verdict = "lower absolute exposure for PCA supported"
+        elif sig and not same:
+            verdict = "inconclusive: opposite signs, signed test overstates the absolute gap"
+        elif not sig:
+            verdict = "no significant difference"
+        else:
+            verdict = "not supported: |PCA beta| >= |eq beta|"
+        rows[fac] = {"beta_pca": bp, "beta_eq": be, "same_sign": same,
+                     "abs_gap_eq_minus_pca": abs(be) - abs(bp),
+                     "signed_diff_beta": diff[f"{fac}_beta"], "signed_diff_t": diff[f"{fac}_t"],
+                     "reading": verdict}
+    return pd.DataFrame(rows).T
 
 
 # --------------------------------------------------------------- T1 stylised entry risk (M3)
@@ -268,6 +439,22 @@ def paired_t(diff):
     return pd.Series({"n": n, "mean_diff": mean, "sd_diff": sd, "se": se, "t": t, "p_value": p,
                       "ci95_lo": mean - stats.t.ppf(0.975, n - 1) * se,
                       "ci95_hi": mean + stats.t.ppf(0.975, n - 1) * se})
+
+
+# --------------------------------------------------------------- T5 volatility (M9)
+def variance_test(net_pca, net_eq):
+    """Pitman-Morgan test of equal variances for two PAIRED series (same months). var(a) = var(b)
+    exactly when corr(a + b, a - b) = 0; t = r sqrt(n - 2) / sqrt(1 - r^2) with n - 2 dof,
+    two-sided. Returns both sds, their ratio (PCA / equal-DV01) and the test."""
+    from scipy import stats
+    a, b = np.asarray(net_pca, float), np.asarray(net_eq, float)
+    n = len(a)
+    r = np.corrcoef(a + b, a - b)[0, 1]
+    t = r * np.sqrt(n - 2) / np.sqrt(1 - r ** 2)
+    p = 2 * stats.t.sf(abs(t), df=n - 2)
+    sa, sb = a.std(ddof=1), b.std(ddof=1)
+    return pd.Series({"n": n, "sd_pca": sa, "sd_eq": sb, "sd_ratio_pca_over_eq": sa / sb,
+                      "pm_corr": r, "pm_t": t, "p_value": p})
 
 
 # --------------------------------------------------------------- T3 block bootstrap (M6 centred)
