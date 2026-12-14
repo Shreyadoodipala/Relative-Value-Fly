@@ -1,0 +1,6 @@
+window,curve,calendar_rows,complete_raw_curves,complete_cleaned_curves,input_pairs_raw,input_pairs_cleaned
+development,LIBOR,3066,2913,2912,2786,2784
+overlap,LIBOR,522,489,489,460,460
+early,SOFR,312,260,260,227,227
+holdout,SOFR,1123,1123,1123,1122,1122
+warm_up,SOFR,501,501,501,500,500

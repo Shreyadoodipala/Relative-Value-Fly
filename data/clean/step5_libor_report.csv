@@ -1,0 +1,3 @@
+window,dates,incomplete_days,longest_incomplete_run,input_pairs,intervals_between_complete_input_dates_spanning_2plus_sessions,extra_input_complete_days_with_carry
+development,3066,154,3,2784,127,154
+overlap,522,33,2,460,28,33

@@ -1,0 +1,2 @@
+curve,tenor,date,prev_date,flag_known_on,prev,value,next,move_bp,reversal_bp,net_bp,peer_median_bp,peers_observed
+LIBOR,12Y,2009-11-11,2009-11-10,2009-11-12,3.8255,3.0032,3.7788,-82.23,77.56,-4.67,1.88,10
