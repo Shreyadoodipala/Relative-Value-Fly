@@ -54,7 +54,7 @@ def main():
     rate_plots.plot_2s10s_slope(frames, use_forward=USE_FORWARD,
                                 path=OUT / "step11_2s10s_slope.png")
     rate_plots.plot_fly_history(with_pca, use_forward=USE_FORWARD,
-                                overlay_mean=True, mean_years=2, mean_bands=False,
+                                overlay_mean=True, mean_years=1, mean_bands=False,
                                 path=OUT / "step11_fly_history.png")
 
     for c in CURVES:

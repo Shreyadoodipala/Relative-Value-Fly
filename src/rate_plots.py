@@ -149,7 +149,7 @@ def pca_fly_bp(frame, pca_df, use_forward=True):
 
 
 # --------------------------------------------------------------- 3. the two flies
-def plot_fly_history(curve_pca, use_forward=True, overlay_mean=False, mean_years=2,
+def plot_fly_history(curve_pca, use_forward=True, overlay_mean=False, mean_years=1,
                      mean_bands=False, path=None):
     """Standard (equal-DV01) and PCA-weighted fly through time, both indices.
 
